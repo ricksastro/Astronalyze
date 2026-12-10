@@ -1155,6 +1155,7 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._sort_reversed: bool = False
         self._filter_pattern: str = ''        # current wildcard filter ('' = no filter)
         self._files_filtered: list[Path] = [] # files matching the active filter
+        self._marked: set[Path] = set()       # files marked for batch delete
 
         # Sequential navigation queue: one background thread loads in order,
         # each result is displayed via signal — no main-thread blocking ever.
@@ -1371,7 +1372,31 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._lw_files.itemClicked.connect(self._on_file_item_clicked)
         self._lw_files.currentRowChanged.connect(self._on_file_row_changed)
         self._lw_files.installEventFilter(self)
+        self._lw_files.viewport().installEventFilter(self)
         rcol.addWidget(self._lw_files, 1)
+
+        # Mark controls for batch delete (no Ctrl/Shift needed — works over
+        # remote desktop).  Right-click or Space/M also toggles a mark.
+        mark_row = QtWidgets.QHBoxLayout()
+        mark_row.setContentsMargins(0, 2, 0, 0)
+        mark_row.setSpacing(2)
+        btn = self._mk_btn('Mark', self._toggle_mark_current)
+        btn.setToolTip('Toggle mark on the current file and move to the next\n'
+                       '(also: right-click a file, or press Space / M)')
+        mark_row.addWidget(btn)
+        btn = self._mk_btn('Mark \u2191', self._mark_to_top)
+        btn.setToolTip('Mark from the top of the list down to the current file')
+        mark_row.addWidget(btn)
+        btn = self._mk_btn('Mark \u2193', self._mark_to_end)
+        btn.setToolTip('Mark from the current file to the end of the list')
+        mark_row.addWidget(btn)
+        btn = self._mk_btn('Unmark', self._clear_marks)
+        btn.setToolTip('Clear all marks')
+        mark_row.addWidget(btn)
+        for i in range(mark_row.count()):
+            mark_row.itemAt(i).widget().setStyleSheet('padding: 4px 4px;')
+        mark_row.addStretch()
+        rcol.addLayout(mark_row)
 
         nav_row = QtWidgets.QHBoxLayout()
         nav_row.setContentsMargins(0, 2, 0, 0)
@@ -1382,6 +1407,8 @@ class Astronalyze(QtWidgets.QMainWindow):
         nav_row.addSpacing(20)
         del_btn = self._mk_btn('Delete', self._delete_image)
         del_btn.setObjectName('del_btn')
+        del_btn.setToolTip('Delete the marked files, or the current file if none are marked')
+        self._btn_delete = del_btn
         nav_row.addWidget(del_btn)
         rcol.addLayout(nav_row)
 
@@ -1527,6 +1554,7 @@ class Astronalyze(QtWidgets.QMainWindow):
             (QtCore.Qt.Key.Key_Equal,  lambda: self._zoom_by(1 / 1.5)),
             (QtCore.Qt.Key.Key_Minus,  lambda: self._zoom_by(1.5)),
             (QtCore.Qt.Key.Key_F,      self._zoom_fit),
+            (QtCore.Qt.Key.Key_M,      self._toggle_mark_current),
         ]
         for key, fn in pairs:
             QtGui.QShortcut(QtGui.QKeySequence(key), self, fn)
@@ -1618,6 +1646,7 @@ class Astronalyze(QtWidgets.QMainWindow):
             except ValueError:
                 pass
         self._files_default = list(self._files)
+        self._marked.clear()
         self._active_sort = None          # prevent reverse-on-open
         self._sort_reversed = False
         self._filter_pattern = ''
@@ -1635,8 +1664,11 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._lw_files.clear()
         for f in self._files:
             self._lw_files.addItem(f.name)
+            if f in self._marked:
+                self._style_item(self._lw_files.item(self._lw_files.count() - 1), True)
         self._lw_files.setCurrentRow(self._index)
         self._lw_files.blockSignals(False)
+        self._update_delete_label()
 
         # Resize the right panel to fit the longest filename.
         # 24px covers item padding (6px × 2) + list widget margins.
@@ -1841,9 +1873,21 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._apply_sort('stars', sorted(base, key=stars_key))
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """Intercept up/down arrow keys in the file list so they use the nav queue."""
+        """Intercept up/down arrow keys in the file list so they use the nav queue,
+        Space to toggle a mark, and right-click on a file to toggle its mark."""
+        if (obj is self._lw_files.viewport()
+                and event.type() in (QtCore.QEvent.Type.MouseButtonPress,
+                                     QtCore.QEvent.Type.MouseButtonDblClick)
+                and event.button() == QtCore.Qt.MouseButton.RightButton):
+            item = self._lw_files.itemAt(event.position().toPoint())
+            if item is not None:
+                self._toggle_mark_row(self._lw_files.row(item))
+            return True   # consume — right-click must not navigate
         if obj is self._lw_files and event.type() == QtCore.QEvent.Type.KeyPress:
             key = event.key()
+            if key == QtCore.Qt.Key.Key_Space:
+                self._toggle_mark_current()
+                return True
             if key == QtCore.Qt.Key.Key_Down:
                 self.next_image()
                 return True   # consume — prevents currentRowChanged from firing
@@ -3115,27 +3159,137 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._btn_stop.setEnabled(False)
 
     # ------------------------------------------------------------------
+    # Marking (batch delete)
+    # ------------------------------------------------------------------
+
+    def _style_item(self, item: QtWidgets.QListWidgetItem | None, marked: bool):
+        """Show a marked file with a red background and struck-through name.
+        Both stay visible when the list is scrolled sideways or the row is current."""
+        if item is None:
+            return
+        font = item.font()
+        font.setStrikeOut(marked)
+        item.setFont(font)
+        item.setBackground(QtGui.QBrush(QtGui.QColor('#6b1d1d')) if marked
+                           else QtGui.QBrush())
+
+    def _visible_marked(self) -> list[Path]:
+        """Marked files in the current (filtered, sorted) list, in list order."""
+        return [f for f in self._files if f in self._marked]
+
+    def _update_delete_label(self):
+        n = len(self._visible_marked())
+        self._btn_delete.setText(f'Delete ({n})' if n else 'Delete')
+
+    def _set_marks(self, rows: range, marked: bool):
+        for row in rows:
+            path = self._files[row]
+            if marked:
+                self._marked.add(path)
+            else:
+                self._marked.discard(path)
+            self._style_item(self._lw_files.item(row), marked)
+        self._update_delete_label()
+
+    def _toggle_mark_row(self, row: int):
+        if 0 <= row < len(self._files):
+            self._set_marks(range(row, row + 1), self._files[row] not in self._marked)
+
+    def _toggle_mark_current(self):
+        """Toggle the current file's mark and move the highlight to the next file
+        (without loading it), so repeated presses mark a run quickly."""
+        if not self._files:
+            return
+        row = self._lw_files.currentRow()
+        if row < 0:
+            row = self._index
+        self._toggle_mark_row(row)
+        if row + 1 < len(self._files):
+            self._lw_files.blockSignals(True)
+            self._lw_files.setCurrentRow(row + 1)
+            self._lw_files.blockSignals(False)
+
+    def _mark_anchor_row(self) -> int:
+        row = self._lw_files.currentRow()
+        return row if row >= 0 else self._index
+
+    def _mark_to_end(self):
+        if self._files:
+            self._set_marks(range(self._mark_anchor_row(), len(self._files)), True)
+
+    def _mark_to_top(self):
+        if self._files:
+            self._set_marks(range(0, self._mark_anchor_row() + 1), True)
+
+    def _clear_marks(self):
+        self._marked.clear()
+        for row in range(self._lw_files.count()):
+            self._style_item(self._lw_files.item(row), False)
+        self._update_delete_label()
+
+    # ------------------------------------------------------------------
     # Delete
     # ------------------------------------------------------------------
 
     def _delete_image(self):
+        """Delete the marked files (after confirmation), or the current file
+        if nothing in the current list is marked."""
         if not self._files:
             return
-        path = self._files[self._index]
-        try:
-            if HAS_SEND2TRASH:
-                _send2trash(str(path))
-            else:
-                os.remove(path)
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, 'Delete failed', str(exc))
+        marked = self._visible_marked()
+        if marked:
+            where = 'the Recycle Bin' if HAS_SEND2TRASH else 'permanent deletion (no Recycle Bin)'
+            names = '\n'.join(f.name for f in marked[:10])
+            if len(marked) > 10:
+                names += f'\n… and {len(marked) - 10} more'
+            reply = QtWidgets.QMessageBox.question(
+                self, 'Delete marked files',
+                f'Send {len(marked)} marked file(s) to {where}?\n\n{names}',
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No)
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            self._delete_paths(marked)
+        else:
+            self._delete_paths([self._files[self._index]])
+
+    def _delete_paths(self, paths: list[Path]):
+        errors: dict[Path, str] = {}
+        for path in paths:
+            try:
+                if HAS_SEND2TRASH:
+                    _send2trash(str(path))
+                else:
+                    os.remove(path)
+            except Exception as exc:
+                errors[path] = str(exc)
+
+        # Rebuild from what is actually on disk: drop every listed file that no
+        # longer exists (send2trash can raise even after moving a file), and
+        # report only the files that are really still there.
+        deleted: set[Path] = {f for f in self._files_default if not f.exists()}
+        failed = [f'{p.name}: {e}' for p, e in errors.items() if p not in deleted]
+        self._clear_marks()
+        if failed:
+            QtWidgets.QMessageBox.critical(
+                self, 'Delete failed',
+                f'{len(failed)} file(s) could not be deleted:\n\n' + '\n'.join(failed[:20]))
+        if not deleted:
             return
 
+        # Stay at the same list position: the first surviving file at or after
+        # the current one, else the last file.
+        survivors_after = [f for f in self._files[self._index:] if f not in deleted]
+        next_file = survivors_after[0] if survivors_after else None
+
         with self._cache_lock:
-            self._cache.pop(path, None)
-        self._files.pop(self._index)
-        self._files_default = [f for f in self._files_default if f != path]
-        self._files_filtered = [f for f in self._files_filtered if f != path]
+            for path in deleted:
+                self._cache.pop(path, None)
+        self._nav_gen += 1   # discard queued loads that may point at deleted files
+        self._files = [f for f in self._files if f not in deleted]
+        self._files_default = [f for f in self._files_default if f not in deleted]
+        self._files_filtered = [f for f in self._files_filtered if f not in deleted]
 
         if not self._files:
             self._data = None
@@ -3145,13 +3299,16 @@ class Astronalyze(QtWidgets.QMainWindow):
             self._lbl_count.setText('0 / 0')
             self._lbl_fwhm.setText('FWHM: —')
             self._lw_files.clear()
+            self._update_delete_label()
             return
 
-        if self._index >= len(self._files):
+        if next_file is not None:
+            self._index = self._files.index(next_file)
+        else:
             self._index = len(self._files) - 1
         self._nav_index = self._index
         self._populate_file_list()
-        self._load_current()
+        self._load_current()   # also refreshes the count label
 
 
 # ---------------------------------------------------------------------------

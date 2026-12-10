@@ -295,6 +295,24 @@ Click **Stop** to pause at the current image.
 
 Click **Delete** (nav row, bottom-right of the file list) or press the **Delete** key to send the current image to the Recycle Bin (using send2trash if available, otherwise permanently deleted). Astronalyze then loads the next image automatically.
 
+### Deleting several images at once
+
+You can mark several files and delete them together. Marking doesn't need Ctrl- or Shift-click, so it works over remote-desktop tools such as RustDesk. A marked file has a red background and its name is struck through.
+
+| To mark | Do this |
+|---------|---------|
+| One file | Right-click it in the file list (right-click again to unmark) |
+| The highlighted file, then move down | Press **Space** (in the file list) or **M**, or click **Mark**. The highlight moves to the next file without loading it, so you can mark a run of files quickly |
+| From the highlighted file to the end of the list | **Mark ↓** |
+| From the top of the list to the highlighted file | **Mark ↑** |
+| Clear all marks | **Unmark** |
+
+A typical workflow: sort by **FWHM**, click the first file you want to discard, click **Mark ↓**, then click **Delete**.
+
+While files are marked, the button reads **Delete (N)**. Clicking it, or pressing the **Delete** key, asks for confirmation and then deletes every marked file. With no marks, Delete removes only the current image, as before.
+
+Marks stay in place when you re-sort. When a filter is active, only the marked files that are visible are deleted and counted. Deleting the marked files clears all marks, and the file list is updated to match what is on disk. Opening a different directory also clears all marks.
+
 ---
 
 ## 15. Keyboard Shortcuts
@@ -303,7 +321,9 @@ Click **Delete** (nav row, bottom-right of the file list) or press the **Delete*
 |-----|--------|
 | ← | Previous image |
 | → | Next image |
-| Delete | Delete current image |
+| Delete | Delete marked images (with confirmation), or the current image if none are marked |
+| Space (file list) / M | Toggle mark on the highlighted file and move down |
+| Right-click (file list) | Toggle mark on that file |
 | + or = | Zoom in |
 | − | Zoom out |
 | F | Fit image in window |
