@@ -159,6 +159,16 @@ The FWHM and Stars sorts read values from the filename, not from measurements ma
 - Clicking any sort button always navigates to the top of the newly sorted list.
 - When a filter is active, sorting applies to the filtered list.
 
+### FWHM / Stars graph
+
+The bottom third of the right panel graphs the FWHM and star-count values from the filenames, one point per file in the list. The graph follows the list's current filter and sort order. The X axis is the file's position in the list (1, 2, 3 …) and each Y axis fits its own range automatically: FWHM on the left (cyan) and Stars on the right (orange).
+
+- The file you are viewing is ringed in white, with a dashed vertical line through it. The marker follows you as you step through files or use Play.
+- Click anywhere on the graph to jump to that file.
+- Tick or untick **FWHM** and **Stars** above the graph to show either series or both.
+- Files without a value in their name leave a gap in that line.
+- Drag the bar between the file list and the graph to resize them.
+
 ---
 
 ## 9. FWHM Map
@@ -285,7 +295,7 @@ Click **FITS Header** (right end of the zoom toolbar, just to the left of the �
 
 ## 13. Slideshow / Play Mode
 
-Click **Play** (bottom bar) to step through the image list automatically. Each image is displayed as soon as it is ready; there is a short minimum display time to prevent flicker on fast drives.
+Click **Play** (right panel, below the ◀ ▶ buttons) to step through the image list automatically. Each image is displayed as soon as it is ready; there is a short minimum display time to prevent flicker on fast drives.
 
 Click **Stop** to pause at the current image.
 
@@ -319,14 +329,16 @@ Marks stay in place when you re-sort. When a filter is active, only the marked f
 
 | Key | Action |
 |-----|--------|
-| ← | Previous image |
-| → | Next image |
+| ← or ↑ | Previous image |
+| → or ↓ | Next image |
 | Delete | Delete marked images (with confirmation), or the current image if none are marked |
-| Space (file list) / M | Toggle mark on the highlighted file and move down |
+| Space / M | Toggle mark on the highlighted file and move down |
 | Right-click (file list) | Toggle mark on that file |
 | + or = | Zoom in |
 | − | Zoom out |
 | F | Fit image in window |
+
+These keys work wherever you last clicked (a button, the image, the graph), so you don't need to click back into the file list first. While you are typing in the filter or scale box, Space, ← and → edit the text instead.
 
 ---
 

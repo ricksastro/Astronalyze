@@ -1412,38 +1412,39 @@ class Astronalyze(QtWidgets.QMainWindow):
         nav_row.addWidget(del_btn)
         rcol.addLayout(nav_row)
 
+        play_row = QtWidgets.QHBoxLayout()
+        play_row.setContentsMargins(0, 2, 0, 0)
+        play_row.setSpacing(2)
         self._btn_play = self._mk_btn('Play', self._play_start)
         self._btn_stop = self._mk_btn('Stop', self._play_stop)
         self._btn_stop.setEnabled(False)
+        play_row.addWidget(self._btn_play)
+        play_row.addWidget(self._btn_stop)
+        play_row.addStretch()
+        rcol.addLayout(play_row)
 
-        splitter.addWidget(right)
+        # Right column = file list (top 2/3) above a FWHM / star-count graph
+        right_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        right_split.setChildrenCollapsible(False)
+        right_split.addWidget(right)
+        right_split.addWidget(self._build_graph_panel())
+        right_split.setStretchFactor(0, 2)
+        right_split.setStretchFactor(1, 1)
+        right_split.setMinimumWidth(160)
+
+        splitter.addWidget(right_split)
 
         splitter.setStretchFactor(0, 1)   # image panel stretches
         splitter.setStretchFactor(1, 0)   # file list keeps its width
         splitter.setSizes([1060, 220])
         self._splitter = splitter
-        splitter.splitterMoved.connect(self._sync_bottom_bar)
 
         layout.addWidget(splitter, 1)
 
         # ── bottom controls ──
-        # Two halves so Play/Stop align under the file-list column
         bot = QtWidgets.QWidget()
-        bot_outer = QtWidgets.QHBoxLayout(bot)
-        bot_outer.setContentsMargins(0, 0, 0, 0)
-        bot_outer.setSpacing(0)
-
-        bot_left = QtWidgets.QWidget()
-        brow = QtWidgets.QHBoxLayout(bot_left)
+        brow = QtWidgets.QHBoxLayout(bot)
         brow.setContentsMargins(8, 4, 8, 4)
-        bot_outer.addWidget(bot_left, 1)
-
-        bot_right = QtWidgets.QWidget()
-        self._bot_right = bot_right
-        brow_right = QtWidgets.QHBoxLayout(bot_right)
-        brow_right.setContentsMargins(0, 4, 8, 4)
-        brow_right.setSpacing(2)
-        bot_outer.addWidget(bot_right, 0)
 
         self._cb_stretch = QtWidgets.QCheckBox('Auto Stretch')
         self._cb_stretch.setChecked(True)
@@ -1475,14 +1476,194 @@ class Astronalyze(QtWidgets.QMainWindow):
         brow.addWidget(self._lbl_pixel)
         brow.addStretch()
 
-        brow_right.addWidget(self._btn_play)
-        brow_right.addWidget(self._btn_stop)
-        brow_right.addStretch()
-
         layout.addWidget(bot)
 
         self._gview.scene().sigMouseClicked.connect(self._on_scene_clicked)
-        QtCore.QTimer.singleShot(0, self._sync_bottom_bar)
+
+    # ------------------------------------------------------------------
+    # FWHM / star-count graph (follows the file list's filter and order)
+    # ------------------------------------------------------------------
+
+    _FWHM_RE  = re.compile(r'FWHM([\d.]+)_', re.IGNORECASE)
+    _STARS_RE = re.compile(r'stars(\d+)_', re.IGNORECASE)
+    _GRAPH_FWHM_CLR  = FG_ACCENT
+    _GRAPH_STARS_CLR = '#ffb347'
+    _GRAPH_MARKED_CLR = '#ff3b3b'
+
+    @classmethod
+    def _name_value(cls, pat: re.Pattern, name: str) -> float:
+        m = pat.search(name)
+        if not m:
+            return float('nan')
+        try:
+            return float(m.group(1))
+        except ValueError:   # e.g. "FWHM2.3.1_"
+            return float('nan')
+
+    def _build_graph_panel(self) -> QtWidgets.QWidget:
+        panel = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(panel)
+        col.setContentsMargins(0, 4, 0, 0)
+        col.setSpacing(2)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(2)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._cb_graph_fwhm = QtWidgets.QCheckBox('FWHM')
+        self._cb_graph_stars = QtWidgets.QCheckBox('Stars')
+        for cb, clr in ((self._cb_graph_fwhm, self._GRAPH_FWHM_CLR),
+                        (self._cb_graph_stars, self._GRAPH_STARS_CLR)):
+            cb.setChecked(True)
+            cb.setStyleSheet(f'color: {clr};')
+            cb.toggled.connect(self._update_graph_visibility)
+            row.addWidget(cb)
+        row.addStretch()
+        col.addLayout(row)
+
+        self._plot = pg.PlotWidget(background=TOOLBAR)
+        pi = self._plot.getPlotItem()
+        pi.hideButtons()
+        pi.setMenuEnabled(False)
+        pi.vb.setMouseEnabled(x=False, y=False)
+        pi.showGrid(x=False, y=True, alpha=0.15)
+        pi.showAxis('right')
+        for name, clr in (('left', self._GRAPH_FWHM_CLR),
+                          ('right', self._GRAPH_STARS_CLR),
+                          ('bottom', FG_DIM)):
+            ax = pi.getAxis(name)
+            ax.setPen(pg.mkPen(FG_DIM))
+            ax.setTextPen(pg.mkPen(clr))
+        pi.getAxis('left').setWidth(34)
+        pi.getAxis('right').setWidth(34)
+
+        # Second ViewBox for star counts, sharing X with the main one
+        self._vb_stars = pg.ViewBox()
+        self._vb_stars.setMouseEnabled(x=False, y=False)
+        self._vb_stars.setMenuEnabled(False)
+        pi.scene().addItem(self._vb_stars)
+        pi.getAxis('right').linkToView(self._vb_stars)
+        self._vb_stars.setXLink(pi.vb)
+        pi.vb.sigResized.connect(
+            lambda: self._vb_stars.setGeometry(pi.vb.sceneBoundingRect()))
+
+        fwhm_c, stars_c = self._GRAPH_FWHM_CLR, self._GRAPH_STARS_CLR
+        self._curve_fwhm = pg.PlotDataItem(
+            pen=pg.mkPen(fwhm_c, width=1), symbol='o', symbolSize=4,
+            symbolPen=None, symbolBrush=fwhm_c, connect='finite')
+        self._curve_stars = pg.PlotDataItem(
+            pen=pg.mkPen(stars_c, width=1), symbol='o', symbolSize=4,
+            symbolPen=None, symbolBrush=stars_c, connect='finite')
+        pi.addItem(self._curve_fwhm)
+        self._vb_stars.addItem(self._curve_stars)
+
+        # Current-file highlight: vertical line + enlarged ringed points
+        self._graph_cursor = pg.InfiniteLine(
+            angle=90, movable=False, pen=pg.mkPen('#ffffff', width=1,
+                                                  style=QtCore.Qt.PenStyle.DashLine))
+        self._graph_cursor.setZValue(-10)
+        pi.addItem(self._graph_cursor, ignoreBounds=True)
+        self._mark_fwhm = pg.ScatterPlotItem(
+            size=11, pen=pg.mkPen('#ffffff', width=2), brush=fwhm_c)
+        self._mark_stars = pg.ScatterPlotItem(
+            size=11, pen=pg.mkPen('#ffffff', width=2), brush=stars_c)
+        self._mark_fwhm.setZValue(10)
+        self._mark_stars.setZValue(10)
+        pi.addItem(self._mark_fwhm)
+        self._vb_stars.addItem(self._mark_stars)
+
+        # Files marked for deletion: red points drawn over the series
+        self._del_fwhm = pg.ScatterPlotItem(
+            size=7, pen=None, brush=self._GRAPH_MARKED_CLR)
+        self._del_stars = pg.ScatterPlotItem(
+            size=7, pen=None, brush=self._GRAPH_MARKED_CLR)
+        self._del_fwhm.setZValue(5)
+        self._del_stars.setZValue(5)
+        pi.addItem(self._del_fwhm)
+        self._vb_stars.addItem(self._del_stars)
+
+        self._graph_x = np.zeros(0)
+        self._graph_fwhm = np.zeros(0)
+        self._graph_stars = np.zeros(0)
+        self._plot.scene().sigMouseClicked.connect(self._on_graph_clicked)
+        col.addWidget(self._plot, 1)
+        return panel
+
+    def _update_graph(self):
+        """Rebuild the graph from self._files (current filter + sort order)."""
+        names = [f.name for f in self._files]
+        n = len(names)
+        self._graph_x = np.arange(1, n + 1, dtype=float)
+        self._graph_fwhm = np.array(
+            [self._name_value(self._FWHM_RE, s) for s in names], dtype=float)
+        self._graph_stars = np.array(
+            [self._name_value(self._STARS_RE, s) for s in names], dtype=float)
+        self._curve_fwhm.setData(self._graph_x, self._graph_fwhm)
+        self._curve_stars.setData(self._graph_x, self._graph_stars)
+        pi = self._plot.getPlotItem()
+        if n:
+            pi.vb.setXRange(1, max(n, 2), padding=0.03)
+        pi.vb.enableAutoRange(axis='y')
+        self._vb_stars.enableAutoRange(axis='y')
+        self._update_graph_visibility()
+        self._update_graph_marker()
+        self._update_graph_marked()
+
+    def _update_graph_visibility(self):
+        pi = self._plot.getPlotItem()
+        has_fwhm = bool(np.isfinite(self._graph_fwhm).any())
+        has_stars = bool(np.isfinite(self._graph_stars).any())
+        show_f = self._cb_graph_fwhm.isChecked() and has_fwhm
+        show_s = self._cb_graph_stars.isChecked() and has_stars
+        for item in (self._curve_fwhm, self._mark_fwhm, self._del_fwhm):
+            item.setVisible(show_f)
+        for item in (self._curve_stars, self._mark_stars, self._del_stars):
+            item.setVisible(show_s)
+        pi.showAxis('left', show_f)
+        pi.showAxis('right', show_s)
+
+    def _update_graph_marker(self):
+        """Highlight the point for the file currently displayed."""
+        n = len(self._graph_x)
+        if not n or not (0 <= self._index < n):
+            self._graph_cursor.hide()
+            self._mark_fwhm.clear()
+            self._mark_stars.clear()
+            return
+        x = self._graph_x[self._index]
+        self._graph_cursor.setValue(x)
+        self._graph_cursor.show()
+        for mark, vals in ((self._mark_fwhm, self._graph_fwhm),
+                           (self._mark_stars, self._graph_stars)):
+            v = vals[self._index]
+            if np.isfinite(v):
+                mark.setData([x], [v])
+            else:
+                mark.clear()
+
+    def _update_graph_marked(self):
+        """Draw the points of files marked for deletion in red."""
+        if len(self._graph_x) != len(self._files):
+            return   # graph not rebuilt yet for this list; _update_graph calls back
+        sel = np.array([f in self._marked for f in self._files], dtype=bool)
+        for item, vals in ((self._del_fwhm, self._graph_fwhm),
+                           (self._del_stars, self._graph_stars)):
+            m = sel & np.isfinite(vals)
+            if m.any():
+                item.setData(self._graph_x[m], vals[m])
+            else:
+                item.clear()
+
+    def _on_graph_clicked(self, event):
+        """Click a point on the graph to jump to that file."""
+        if event.button() != QtCore.Qt.MouseButton.LeftButton or not self._files:
+            return
+        vb = self._plot.getPlotItem().vb
+        if not vb.sceneBoundingRect().contains(event.scenePos()):
+            return
+        x = vb.mapSceneToView(event.scenePos()).x()
+        row = int(round(x)) - 1
+        row = max(0, min(len(self._files) - 1, row))
+        self._lw_files.setCurrentRow(row)   # fires _on_file_row_changed
 
     def _on_scene_clicked(self, event):
         if self._data is None:
@@ -1549,6 +1730,11 @@ class Astronalyze(QtWidgets.QMainWindow):
         pairs = [
             (QtCore.Qt.Key.Key_Left,   self.prev_image),
             (QtCore.Qt.Key.Key_Right,  self.next_image),
+            # Up/Down/Space work wherever focus is (e.g. after clicking a
+            # button or the image), not only when the file list has focus.
+            (QtCore.Qt.Key.Key_Up,     self.prev_image),
+            (QtCore.Qt.Key.Key_Down,   self.next_image),
+            (QtCore.Qt.Key.Key_Space,  self._toggle_mark_current),
             (QtCore.Qt.Key.Key_Delete, self._delete_image),
             (QtCore.Qt.Key.Key_Plus,   lambda: self._zoom_by(1 / 1.5)),
             (QtCore.Qt.Key.Key_Equal,  lambda: self._zoom_by(1 / 1.5)),
@@ -1558,6 +1744,10 @@ class Astronalyze(QtWidgets.QMainWindow):
         ]
         for key, fn in pairs:
             QtGui.QShortcut(QtGui.QKeySequence(key), self, fn)
+        # Buttons and checkboxes never take keyboard focus, so a click leaves
+        # focus where it was and Space can't re-press the last button clicked.
+        for w in self.findChildren(QtWidgets.QAbstractButton):
+            w.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
 
     # ------------------------------------------------------------------
     # Zoom  (PyQtGraph ViewBox handles the actual pan/zoom via GPU;
@@ -1669,6 +1859,7 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._lw_files.setCurrentRow(self._index)
         self._lw_files.blockSignals(False)
         self._update_delete_label()
+        self._update_graph()
 
         # Resize the right panel to fit the longest filename.
         # 24px covers item padding (6px × 2) + list widget margins.
@@ -1837,7 +2028,7 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._apply_sort('default', list(self._get_base_files()))
 
     def _sort_fwhm(self):
-        _PAT = re.compile(r'FWHM([\d.]+)_', re.IGNORECASE)
+        _PAT = self._FWHM_RE
         base = self._get_base_files()
         matched = [f for f in base if _PAT.search(f.name)]
         if not matched:
@@ -1855,7 +2046,7 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._apply_sort('fwhm', sorted(base, key=fwhm_key))
 
     def _sort_stars(self):
-        _PAT = re.compile(r'stars(\d+)_', re.IGNORECASE)
+        _PAT = self._STARS_RE
         base = self._get_base_files()
         matched = [f for f in base if _PAT.search(f.name)]
         if not matched:
@@ -1920,6 +2111,7 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._lw_files.blockSignals(True)
         self._lw_files.setCurrentRow(self._index)
         self._lw_files.blockSignals(False)
+        self._update_graph_marker()
         self._lbl_fwhm.setText('FWHM: —')
         self._scatter.clear()
         for item in self._fwhm_label_items:
@@ -3013,12 +3205,6 @@ class Astronalyze(QtWidgets.QMainWindow):
 
         dlg.exec()
 
-    def _sync_bottom_bar(self):
-        """Keep bot_right width equal to the right splitter column."""
-        sizes = self._splitter.sizes()
-        if len(sizes) >= 2:
-            self._bot_right.setFixedWidth(sizes[1])
-
     def _update_scope_label(self):
         name, focal_mm, fratio = self._scope_info or (None, None, None)
         parts = []
@@ -3180,6 +3366,7 @@ class Astronalyze(QtWidgets.QMainWindow):
     def _update_delete_label(self):
         n = len(self._visible_marked())
         self._btn_delete.setText(f'Delete ({n})' if n else 'Delete')
+        self._update_graph_marked()
 
     def _set_marks(self, rows: range, marked: bool):
         for row in rows:
@@ -3300,6 +3487,7 @@ class Astronalyze(QtWidgets.QMainWindow):
             self._lbl_fwhm.setText('FWHM: —')
             self._lw_files.clear()
             self._update_delete_label()
+            self._update_graph()
             return
 
         if next_file is not None:
