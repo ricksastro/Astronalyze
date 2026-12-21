@@ -152,7 +152,7 @@ The **Sort** section at the top of the right panel contains three buttons:
 | **FWHM** | Numerically by the value following `FWHM` in the filename (e.g. `light_FWHM2.35_001.fits` → 2.35) |
 | **Stars** | Numerically by the integer following `stars` in the filename (e.g. `light_stars123_001.fits` → 123) |
 
-The FWHM and Stars sorts read values from the filename, not from measurements made in Astronalyze. Capture software such as NINA can add these values to filenames. Files without a value go to the end of the list. If no file in the list has a value, a message says so and the order is left unchanged.
+The FWHM and Stars sorts read values from the filename, not from measurements made in Astronalyze. Capture software such as NINA can add these values to filenames, and [Update FWHM](#update-fwhm) can replace the FWHM values with Astronalyze's own. Files without a value go to the end of the list. If no file in the list has a value, a message says so and the order is left unchanged.
 
 - The active sort button is highlighted and prefixed with **+** (ascending) or **−** (descending).
 - Clicking the active sort button a second time **reverses** the order.
@@ -169,6 +169,16 @@ The bottom third of the right panel graphs the FWHM and star-count values from t
 - Files without a value in their name leave a gap in that line.
 - Drag the bar between the file list and the graph to resize them.
 
+### Update FWHM
+
+Click **Update FWHM** (above the Delete button) to replace the FWHM value in each filename with one measured by Astronalyze. It works on every file in the current list, so an active filter limits which files are changed. It asks for confirmation first, because the old values are lost.
+
+- The new value is the central FWHM: the median over stars in the central 50% of the image, using each star's narrower axis. That makes it a better indication of seeing, because elongation from tracking or tilt affects it less. The FWHM Map and Inspector average the two axes instead, so the map's **ctr** number is usually a little higher.
+- Values are in arcseconds, using the plate scale in each file's header, or the **Scale** field if the header has none. With no plate scale at all, the value is in pixels and the closing message says so.
+- Files with no `FWHM<value>_` in the name are left alone. Files that can't be measured keep their old name and are listed at the end.
+- It takes several seconds per file. The button shows progress, and you can keep viewing images while it runs. Click it again to stop; files already renamed keep their new names.
+- Opening another directory or closing Astronalyze also stops it.
+
 ---
 
 ## 9. FWHM Map
@@ -176,7 +186,7 @@ The bottom third of the right panel graphs the FWHM and star-count values from t
 The FWHM Map analyses star shapes across the entire image to produce a spatial map of focus/seeing quality.
 
 ### Computing the Map
-Click **FWHM Map**. Astronalyze detects stars, fits a Moffat profile (β = 4) to each one, then interpolates the results using Gaussian kernel regression. The computation runs in a background thread; the button shows *Computing…* while it runs.
+Click **FWHM Map**. Astronalyze detects stars, fits an elliptical Moffat profile (β = 2.5) to each one, averages the FWHM of its two axes, then interpolates the results using Gaussian kernel regression. The computation runs in a background thread; the button shows *Computing…* while it runs.
 
 ### Reading the Map
 Once complete, a colour overlay appears on the image:

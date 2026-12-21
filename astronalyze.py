@@ -409,18 +409,18 @@ def extract_telescope_info(kw) -> tuple:
     return name, focal_mm, fratio
 
 # ---------------------------------------------------------------------------
-# 2-D Moffat (beta=4) for star fitting
+# 2-D Moffat (beta=2.5) for star fitting
 # ---------------------------------------------------------------------------
 
-_MOFFAT_BETA = 4.0
-# FWHM = 2 * alpha * sqrt(2^(1/beta) - 1); pre-compute the factor for beta=4
-_MOFFAT_FWHM_FACTOR = 2.0 * float(np.sqrt(2.0 ** (1.0 / _MOFFAT_BETA) - 1.0))  # ≈ 1.287
+_MOFFAT_BETA = 2.5
+# FWHM = 2 * alpha * sqrt(2^(1/beta) - 1); pre-compute the factor
+_MOFFAT_FWHM_FACTOR = 2.0 * float(np.sqrt(2.0 ** (1.0 / _MOFFAT_BETA) - 1.0))  # ≈ 1.131
 # For initial alpha guess: half-max radius ≈ alpha * sqrt(2^(1/beta)-1)
-_MOFFAT_ALPHA_SCALE = float(np.sqrt(2.0 ** (1.0 / _MOFFAT_BETA) - 1.0))         # ≈ 0.644
+_MOFFAT_ALPHA_SCALE = float(np.sqrt(2.0 ** (1.0 / _MOFFAT_BETA) - 1.0))         # ≈ 0.565
 
 
-def _moffat4_2d(xy, amplitude, xo, yo, alpha_x, alpha_y, theta, offset):
-    """Elliptical 2-D Moffat profile with beta fixed at 4."""
+def _moffat_2d(xy, amplitude, xo, yo, alpha_x, alpha_y, theta, offset):
+    """Elliptical 2-D Moffat profile with beta fixed at _MOFFAT_BETA."""
     x, y = xy
     ct, st = np.cos(theta), np.sin(theta)
     dx, dy = x - xo, y - yo
@@ -430,8 +430,11 @@ def _moffat4_2d(xy, amplitude, xo, yo, alpha_x, alpha_y, theta, offset):
     return (offset + amplitude * (1.0 + rr) ** (-_MOFFAT_BETA)).ravel()
 
 
-def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = None):
-    """Fit 2-D Moffat4 to a star cutout; return FWHM in pixels or None.
+def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = None,
+                  narrow_axis: bool = False):
+    """Fit a 2-D Moffat (beta=2.5) to a star cutout; return its FWHM in
+    pixels, or None.  The FWHM is the average of the two axes, or that of the
+    narrower axis alone if narrow_axis is set.
 
     cx_hint / cy_hint: expected star centre within the cutout (pixels).
     When supplied the fit is anchored near that position and amplitude is
@@ -465,7 +468,7 @@ def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = No
     if amp <= 0:
         return None
     # Estimate initial alpha from pixels above half-maximum.
-    # For Moffat4, half-max radius ≈ alpha * _MOFFAT_ALPHA_SCALE, so
+    # Half-max radius ≈ alpha * _MOFFAT_ALPHA_SCALE, so
     # alpha ≈ sqrt(above/pi) / _MOFFAT_ALPHA_SCALE.
     half_max = bg + amp * 0.5
     above = max(1, int((cutout >= half_max).sum()))
@@ -476,7 +479,7 @@ def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = No
     alpha_max = min(h, w) / 2.0
     try:
         popt, _ = curve_fit(
-            _moffat4_2d,
+            _moffat_2d,
             (x_idx, y_idx),
             cutout.ravel(),
             p0=[amp, xo, yo, alpha0, alpha0, 0.0, bg],
@@ -491,11 +494,164 @@ def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = No
         ax, ay = abs(popt[3]), abs(popt[4])
         if max(ax, ay) / max(min(ax, ay), 0.1) > 2.0:   # too elongated → double/blend
             return None
-        fwhm_x = _MOFFAT_FWHM_FACTOR * ax
-        fwhm_y = _MOFFAT_FWHM_FACTOR * ay
-        return float(np.sqrt((fwhm_x ** 2 + fwhm_y ** 2) / 2.0))
+        return float(_MOFFAT_FWHM_FACTOR * (min(ax, ay) if narrow_axis else (ax + ay) / 2.0))
     except Exception:
         return None
+
+def measure_star_fwhms(data: np.ndarray,
+                       narrow_axis: bool = False) -> list[tuple[float, float, float]]:
+    """Detect stars across an image and fit each one (see fit_star_fwhm).
+
+    Returns [(x, y, fwhm_px), ...] after outlier rejection.  Raises ValueError
+    with a user-readable reason when there are too few usable stars.
+    """
+    if data.ndim == 3:
+        work = (data[0] if data.shape[0] in (1, 3) and data.shape[0] < data.shape[1]
+                else data[:, :, 0]).astype(np.float64)
+    else:
+        work = data.astype(np.float64)
+    work = np.nan_to_num(work)
+    image_max = float(work.max())
+    sat_level = _bit_depth_max(image_max)
+
+    # Subsample for detection: 4× faster stats + convolution with no
+    # meaningful loss — stars are still easily found at half resolution.
+    det_stride = 2
+    detect = work[::det_stride, ::det_stride]
+    _, median, std = sigma_clipped_stats(detect, sigma=3.0)
+    daofind = DAOStarFinder(fwhm=max(2.0, 4.0 / det_stride),
+                            threshold=5.0 * std)
+    sources = daofind(detect - median)
+    # Scale centroid coordinates back to full-resolution pixels
+    if sources is not None and len(sources) > 0:
+        sources['xcentroid'] = np.array(sources['xcentroid']) * det_stride
+        sources['ycentroid'] = np.array(sources['ycentroid']) * det_stride
+
+    if sources is None or len(sources) == 0:
+        raise ValueError('no stars found')
+
+    sources.sort('peak', reverse=True)
+
+    # Record positions of saturated stars so we can exclude neighbours.
+    est_raw_all = np.array(sources['peak']) + median
+    sat_mask = est_raw_all >= sat_level * 0.75
+    sat_xs = np.array(sources['xcentroid'])[sat_mask]
+    sat_ys = np.array(sources['ycentroid'])[sat_mask]
+
+    # Pre-filter saturated sources before grid selection so each cell
+    # gets the brightest *valid* star, not just the brightest overall.
+    est_raw = est_raw_all
+    sources = sources[est_raw < sat_level * 0.75]
+    # Roundness filter: reject elongated sources (double stars, blends)
+    round_ok = ((np.abs(sources['roundness1']) < 0.5) &
+                (np.abs(sources['roundness2']) < 0.5))
+    sources = sources[round_ok]
+    if len(sources) == 0:
+        raise ValueError('no unsaturated stars found')
+
+    h, w = work.shape
+    xs_all = np.array(sources['xcentroid'])
+    ys_all = np.array(sources['ycentroid'])
+
+    # Exclude candidates too close to a saturated star — their PSF
+    # is contaminated by scattered light and will skew the FWHM map.
+    if len(sat_xs) > 0:
+        excl_radius = max(150.0, min(w, h) * 0.03)
+        too_close = np.zeros(len(sources), dtype=bool)
+        for sx, sy in zip(sat_xs, sat_ys):
+            d2 = (xs_all - sx) ** 2 + (ys_all - sy) ** 2
+            too_close |= d2 < excl_radius ** 2
+        sources = sources[~too_close]
+        xs_all  = xs_all[~too_close]
+        ys_all  = ys_all[~too_close]
+
+    # For sparse fields use every detected star.
+    # For dense fields grid-sample (7×7 cells) to bound computation.
+    N_GRID = 7
+    if len(sources) <= N_GRID * N_GRID:
+        candidates = sources
+    else:
+        cell_w = w / N_GRID
+        cell_h = h / N_GRID
+        grid_selected = []
+        for gr in range(N_GRID):
+            for gc in range(N_GRID):
+                x0, x1c = gc * cell_w, (gc + 1) * cell_w
+                y0, y1c = gr * cell_h, (gr + 1) * cell_h
+                mask = ((xs_all >= x0) & (xs_all < x1c) &
+                        (ys_all >= y0) & (ys_all < y1c))
+                cell = sources[mask]
+                if len(cell) > 0:
+                    for row in cell[:3]:   # top 3 so saturated brightest doesn't void the cell
+                        grid_selected.append(row)
+        candidates = grid_selected
+
+    if not candidates:
+        raise ValueError('no stars found')
+
+    half = 30
+    fwhm_pts = []   # (x, y, fwhm)
+    for src in candidates:
+        x, y = int(src['xcentroid']), int(src['ycentroid'])
+        x1, x2 = max(0, x - half), min(w, x + half)
+        y1, y2 = max(0, y - half), min(h, y + half)
+        if (x2 - x1) < 8 or (y2 - y1) < 8:
+            continue
+        cutout = work[y1:y2, x1:x2].copy()
+        peak = cutout.max()
+        if peak > sat_level * 0.75:
+            continue
+        if (cutout >= peak * 0.995).sum() > 4:
+            continue
+        # Reject hot pixel pairs: a real star has many pixels above
+        # quarter-max; a 1–2 pixel defect has almost none.
+        bg = float(np.percentile(cutout, 20))
+        amp = peak - bg
+        if amp <= 0 or int((cutout > bg + amp * 0.25).sum()) < 5:
+            continue
+        fwhm = fit_star_fwhm(cutout, cx_hint=x - x1, cy_hint=y - y1,
+                             narrow_axis=narrow_axis)
+        if fwhm is not None and 1.0 < fwhm < 30.0:
+            fwhm_pts.append((float(src['xcentroid']),
+                             float(src['ycentroid']), fwhm))
+
+    if len(fwhm_pts) < 3:
+        raise ValueError('not enough stars for map')
+
+    # Local spatial outlier rejection: compare each point to its k
+    # nearest neighbours rather than the global median.  This keeps
+    # gradual FWHM gradients (field curvature, coma) while removing
+    # spotty outliers (double stars, cosmic rays, blended sources)
+    # whose FWHM is inconsistent with their immediate surroundings.
+    if len(fwhm_pts) >= 6:
+        from scipy.spatial import cKDTree
+        pts_xy  = np.array([(p[0], p[1]) for p in fwhm_pts])
+        vals_np = np.array([p[2]          for p in fwhm_pts])
+        k       = min(6, len(fwhm_pts) - 1)
+        tree    = cKDTree(pts_xy)
+        _, idxs = tree.query(pts_xy, k=k + 1)   # col-0 is self
+        local_good = np.ones(len(fwhm_pts), dtype=bool)
+        for i in range(len(fwhm_pts)):
+            nbr_vals    = vals_np[idxs[i, 1:]]
+            local_med   = np.median(nbr_vals)
+            local_mad   = np.median(np.abs(nbr_vals - local_med))
+            local_sigma = local_mad * 1.4826
+            if abs(vals_np[i] - local_med) > 3.0 * max(local_sigma, 0.3):
+                local_good[i] = False
+        fwhm_pts = [p for p, g in zip(fwhm_pts, local_good) if g]
+
+    if len(fwhm_pts) < 3:
+        raise ValueError('not enough stars after outlier rejection')
+    return fwhm_pts
+
+
+def center_fwhm(pts: list, w: int, h: int) -> float | None:
+    """Median FWHM of the stars in the central 50% of the frame (the dashed
+    box on the FWHM map), or None if there are none."""
+    ctr = [f for x, y, f in pts
+           if w * 0.25 <= x <= w * 0.75 and h * 0.25 <= y <= h * 0.75]
+    return float(np.median(ctr)) if ctr else None
+
 
 # ---------------------------------------------------------------------------
 # Donut-star collimation analysis
@@ -1106,6 +1262,8 @@ class Astronalyze(QtWidgets.QMainWindow):
     _sig_inspector_done  = QtCore.pyqtSignal(dict)   # {(row,col): fwhm_px or None}
     _sig_collim_done     = QtCore.pyqtSignal(object, object, object, object)  # (rgba, contour_paths, donuts, best_info)
     _sig_collim_msg      = QtCore.pyqtSignal(str)
+    _sig_upd_rename      = QtCore.pyqtSignal(object)  # request dict from the Update FWHM worker
+    _sig_upd_done        = QtCore.pyqtSignal(object)  # job dict
 
     def __init__(self, start_path: str | None = None):
         super().__init__()
@@ -1156,6 +1314,8 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._filter_pattern: str = ''        # current wildcard filter ('' = no filter)
         self._files_filtered: list[Path] = [] # files matching the active filter
         self._marked: set[Path] = set()       # files marked for batch delete
+        self._renamed: dict[Path, Path] = {}  # old -> new path, for loads already in flight
+        self._upd_job: dict | None = None     # running Update FWHM job
 
         # Sequential navigation queue: one background thread loads in order,
         # each result is displayed via signal — no main-thread blocking ever.
@@ -1172,6 +1332,8 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._sig_inspector_done.connect(self._show_inspector_fwhm)
         self._sig_collim_done.connect(self._show_collimation)
         self._sig_collim_msg.connect(self._on_collim_msg)
+        self._sig_upd_rename.connect(self._on_upd_rename)
+        self._sig_upd_done.connect(self._on_upd_done)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -1211,6 +1373,7 @@ class Astronalyze(QtWidgets.QMainWindow):
                 pass
 
     def closeEvent(self, event):
+        self._cancel_update_fwhm()
         cfg = _load_config()
         cfg['geometry'] = bytes(self.saveGeometry()).hex()
         _save_config(cfg)
@@ -1397,6 +1560,16 @@ class Astronalyze(QtWidgets.QMainWindow):
             mark_row.itemAt(i).widget().setStyleSheet('padding: 4px 4px;')
         mark_row.addStretch()
         rcol.addLayout(mark_row)
+
+        upd_row = QtWidgets.QHBoxLayout()
+        upd_row.setContentsMargins(0, 2, 0, 0)
+        upd_row.addStretch()
+        self._btn_upd_fwhm = self._mk_btn('Update FWHM', self._toggle_update_fwhm)
+        self._btn_upd_fwhm.setToolTip(
+            'Measure the central FWHM of every file in the list and write it\n'
+            'into the FWHM value in the file name. Click again to stop.')
+        upd_row.addWidget(self._btn_upd_fwhm)
+        rcol.addLayout(upd_row)
 
         nav_row = QtWidgets.QHBoxLayout()
         nav_row.setContentsMargins(0, 2, 0, 0)
@@ -1813,6 +1986,8 @@ class Astronalyze(QtWidgets.QMainWindow):
             self._open_dir(d)
 
     def _open_dir(self, path: str, select_file: Path | None = None):
+        self._cancel_update_fwhm()
+        self._renamed.clear()
         self._directory = Path(path)
         self._files = sorted(
             f for f in self._directory.iterdir()
@@ -2188,6 +2363,7 @@ class Astronalyze(QtWidgets.QMainWindow):
     def _cache_put(self, path: Path, data: np.ndarray, scale: float | None,
                    scope_info: tuple = (None, None, None), precomp: dict | None = None):
         """Insert into the LRU cache, evicting the oldest entry if full."""
+        path = self._current_path(path)   # may have been renamed while loading
         with self._cache_lock:
             self._cache[path] = (data, scale, scope_info, precomp)
             self._cache.move_to_end(path)
@@ -2332,147 +2508,8 @@ class Astronalyze(QtWidgets.QMainWindow):
     def _fwhm_map_worker(self):
         try:
             data = self._data
-            if data.ndim == 3:
-                work = (data[0] if data.shape[0] in (1, 3) and data.shape[0] < data.shape[1]
-                        else data[:, :, 0]).astype(np.float64)
-            else:
-                work = data.astype(np.float64)
-            work = np.nan_to_num(work)
-            image_max = float(work.max())
-            sat_level = _bit_depth_max(image_max)
-
-            # Subsample for detection: 4× faster stats + convolution with no
-            # meaningful loss — stars are still easily found at half resolution.
-            det_stride = 2
-            detect = work[::det_stride, ::det_stride]
-            _, median, std = sigma_clipped_stats(detect, sigma=3.0)
-            daofind = DAOStarFinder(fwhm=max(2.0, 4.0 / det_stride),
-                                    threshold=5.0 * std)
-            sources = daofind(detect - median)
-            # Scale centroid coordinates back to full-resolution pixels
-            if sources is not None and len(sources) > 0:
-                sources['xcentroid'] = np.array(sources['xcentroid']) * det_stride
-                sources['ycentroid'] = np.array(sources['ycentroid']) * det_stride
-
-            if sources is None or len(sources) == 0:
-                self._sig_map_msg.emit('no stars found')
-                return
-
-            sources.sort('peak', reverse=True)
-
-            # Record positions of saturated stars so we can exclude neighbours.
-            est_raw_all = np.array(sources['peak']) + median
-            sat_mask = est_raw_all >= sat_level * 0.75
-            sat_xs = np.array(sources['xcentroid'])[sat_mask]
-            sat_ys = np.array(sources['ycentroid'])[sat_mask]
-
-            # Pre-filter saturated sources before grid selection so each cell
-            # gets the brightest *valid* star, not just the brightest overall.
-            est_raw = est_raw_all
-            sources = sources[est_raw < sat_level * 0.75]
-            # Roundness filter: reject elongated sources (double stars, blends)
-            round_ok = ((np.abs(sources['roundness1']) < 0.5) &
-                        (np.abs(sources['roundness2']) < 0.5))
-            sources = sources[round_ok]
-            if len(sources) == 0:
-                self._sig_map_msg.emit('no unsaturated stars found')
-                return
-
-            h, w = work.shape
-            xs_all = np.array(sources['xcentroid'])
-            ys_all = np.array(sources['ycentroid'])
-
-            # Exclude candidates too close to a saturated star — their PSF
-            # is contaminated by scattered light and will skew the FWHM map.
-            if len(sat_xs) > 0:
-                excl_radius = max(150.0, min(w, h) * 0.03)
-                too_close = np.zeros(len(sources), dtype=bool)
-                for sx, sy in zip(sat_xs, sat_ys):
-                    d2 = (xs_all - sx) ** 2 + (ys_all - sy) ** 2
-                    too_close |= d2 < excl_radius ** 2
-                sources = sources[~too_close]
-                xs_all  = xs_all[~too_close]
-                ys_all  = ys_all[~too_close]
-
-            # For sparse fields use every detected star.
-            # For dense fields grid-sample (7×7 cells) to bound computation.
-            N_GRID = 7
-            if len(sources) <= N_GRID * N_GRID:
-                candidates = sources
-            else:
-                cell_w = w / N_GRID
-                cell_h = h / N_GRID
-                grid_selected = []
-                for gr in range(N_GRID):
-                    for gc in range(N_GRID):
-                        x0, x1c = gc * cell_w, (gc + 1) * cell_w
-                        y0, y1c = gr * cell_h, (gr + 1) * cell_h
-                        mask = ((xs_all >= x0) & (xs_all < x1c) &
-                                (ys_all >= y0) & (ys_all < y1c))
-                        cell = sources[mask]
-                        if len(cell) > 0:
-                            for row in cell[:3]:   # top 3 so saturated brightest doesn't void the cell
-                                grid_selected.append(row)
-                candidates = grid_selected
-
-            if not candidates:
-                self._sig_map_msg.emit('no stars found')
-                return
-
-            half = 30
-            fwhm_pts = []   # (x, y, fwhm)
-            for src in candidates:
-                x, y = int(src['xcentroid']), int(src['ycentroid'])
-                x1, x2 = max(0, x - half), min(w, x + half)
-                y1, y2 = max(0, y - half), min(h, y + half)
-                if (x2 - x1) < 8 or (y2 - y1) < 8:
-                    continue
-                cutout = work[y1:y2, x1:x2].copy()
-                peak = cutout.max()
-                if peak > sat_level * 0.75:
-                    continue
-                if (cutout >= peak * 0.995).sum() > 4:
-                    continue
-                # Reject hot pixel pairs: a real star has many pixels above
-                # quarter-max; a 1–2 pixel defect has almost none.
-                bg = float(np.percentile(cutout, 20))
-                amp = peak - bg
-                if amp <= 0 or int((cutout > bg + amp * 0.25).sum()) < 5:
-                    continue
-                fwhm = fit_star_fwhm(cutout, cx_hint=x - x1, cy_hint=y - y1)
-                if fwhm is not None and 1.0 < fwhm < 30.0:
-                    fwhm_pts.append((float(src['xcentroid']),
-                                     float(src['ycentroid']), fwhm))
-
-            if len(fwhm_pts) < 3:
-                self._sig_map_msg.emit('not enough stars for map')
-                return
-
-            # Local spatial outlier rejection: compare each point to its k
-            # nearest neighbours rather than the global median.  This keeps
-            # gradual FWHM gradients (field curvature, coma) while removing
-            # spotty outliers (double stars, cosmic rays, blended sources)
-            # whose FWHM is inconsistent with their immediate surroundings.
-            if len(fwhm_pts) >= 6:
-                from scipy.spatial import cKDTree
-                pts_xy  = np.array([(p[0], p[1]) for p in fwhm_pts])
-                vals_np = np.array([p[2]          for p in fwhm_pts])
-                k       = min(6, len(fwhm_pts) - 1)
-                tree    = cKDTree(pts_xy)
-                _, idxs = tree.query(pts_xy, k=k + 1)   # col-0 is self
-                local_good = np.ones(len(fwhm_pts), dtype=bool)
-                for i in range(len(fwhm_pts)):
-                    nbr_vals    = vals_np[idxs[i, 1:]]
-                    local_med   = np.median(nbr_vals)
-                    local_mad   = np.median(np.abs(nbr_vals - local_med))
-                    local_sigma = local_mad * 1.4826
-                    if abs(vals_np[i] - local_med) > 3.0 * max(local_sigma, 0.3):
-                        local_good[i] = False
-                fwhm_pts = [p for p, g in zip(fwhm_pts, local_good) if g]
-
-            if len(fwhm_pts) < 3:
-                self._sig_map_msg.emit('not enough stars after outlier rejection')
-                return
+            h, w = self._get_image_hw()
+            fwhm_pts = measure_star_fwhms(data)
 
             pts  = np.array([(p[0], p[1]) for p in fwhm_pts])
             vals = np.array([p[2]          for p in fwhm_pts])
@@ -2484,6 +2521,8 @@ class Astronalyze(QtWidgets.QMainWindow):
             avg_fwhm = float(np.median(grid_z))
             self._sig_map_done.emit(rgba, contour_paths, fwhm_pts, avg_fwhm)
 
+        except ValueError as exc:
+            self._sig_map_msg.emit(str(exc))
         except Exception as exc:
             self._sig_map_msg.emit(f'map error — {exc}')
 
@@ -2536,8 +2575,9 @@ class Astronalyze(QtWidgets.QMainWindow):
         h, w = self._get_image_hw()
         cx0, cx1 = w * 0.25, w * 0.75
         cy0, cy1 = h * 0.25, h * 0.75
-        ctr_pts = [p[2] for p in fwhm_pts if cx0 <= p[0] <= cx1 and cy0 <= p[1] <= cy1]
-        ctr_fwhm = float(np.median(ctr_pts)) if ctr_pts else avg_fwhm
+        ctr_fwhm = center_fwhm(fwhm_pts, w, h)
+        if ctr_fwhm is None:
+            ctr_fwhm = avg_fwhm
         self._last_map_fwhm = (avg_fwhm, ctr_fwhm)
         self._refresh_map_fwhm_label()
 
@@ -3293,6 +3333,7 @@ class Astronalyze(QtWidgets.QMainWindow):
                 self._nav_loader_active = False
                 return
             try:
+                path = self._current_path(path)
                 with self._cache_lock:
                     in_cache = path in self._cache
                 if not in_cache:
@@ -3415,6 +3456,205 @@ class Astronalyze(QtWidgets.QMainWindow):
         self._update_delete_label()
 
     # ------------------------------------------------------------------
+    # Update FWHM (measure every listed file, rename with the new value)
+    # ------------------------------------------------------------------
+
+    def _current_path(self, path: Path) -> Path:
+        """Follow any Update FWHM renames of path."""
+        while path in self._renamed:
+            path = self._renamed[path]
+        return path
+
+    def _toggle_update_fwhm(self):
+        if self._upd_job is not None:
+            self._upd_job['cancel'].set()
+            self._btn_upd_fwhm.setEnabled(False)
+            self._btn_upd_fwhm.setText('Stopping…')
+            return
+        if not HAS_PHOTUTILS or not HAS_SCIPY:
+            QtWidgets.QMessageBox.critical(self, 'Missing library',
+                'photutils and scipy are required.\nRun:  pip install photutils scipy')
+            return
+        paths = [f for f in self._files if self._FWHM_RE.search(f.name)]
+        skipped = len(self._files) - len(paths)
+        if not paths:
+            QtWidgets.QMessageBox.information(
+                self, 'Update FWHM',
+                'No file names in the list contain FWHM<value>_ to update.')
+            return
+        msg = (f'Measure the central FWHM of {len(paths)} file(s) and rename each one '
+               f'with the new value?\n\n'
+               f'The FWHM values now in the names will be lost.')
+        if skipped:
+            msg += f'\n\n{skipped} file(s) with no FWHM value in the name will be left alone.'
+        if QtWidgets.QMessageBox.question(
+                self, 'Update FWHM', msg,
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No
+                ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        job = {'paths': [self._current_path(p) for p in paths],
+               'cancel': threading.Event(), 'scale': self._plate_scale,
+               'updated': 0, 'pixels': 0, 'failed': []}
+        self._upd_job = job
+        self._btn_upd_fwhm.setText(f'Stop (0/{len(paths)})')
+        threading.Thread(target=self._update_fwhm_worker, args=(job,), daemon=True).start()
+
+    def _cancel_update_fwhm(self):
+        """Abandon a running job; its remaining results are ignored."""
+        if self._upd_job is not None:
+            self._upd_job['cancel'].set()
+            self._upd_job = None
+            self._btn_upd_fwhm.setEnabled(True)
+            self._btn_upd_fwhm.setText('Update FWHM')
+
+    def _update_fwhm_worker(self, job: dict):
+        for n, path in enumerate(job['paths'], 1):
+            if job['cancel'].is_set():
+                break
+            fwhm = error = None
+            arcsec = False
+            try:
+                if path.suffix.lower() == '.xisf':
+                    data, kw = load_xisf(str(path))
+                    scale = extract_plate_scale_xisf(kw)
+                else:
+                    data, hdr = load_fits(str(path))
+                    scale = extract_plate_scale(hdr)
+                scale = scale or job['scale']
+                if data.ndim == 2:
+                    h, w = data.shape
+                elif data.shape[0] in (1, 3) and data.shape[0] < data.shape[1]:
+                    h, w = data.shape[1:]
+                else:
+                    h, w = data.shape[:2]
+                # Narrower axis: least affected by tracking error, tilt and coma,
+                # so it is the better indication of seeing.
+                fwhm = center_fwhm(measure_star_fwhms(data, narrow_axis=True), w, h)
+                if fwhm is None:
+                    error = 'no usable stars in the center'
+                elif scale:
+                    fwhm *= scale
+                    arcsec = True
+            except Exception as exc:
+                error = str(exc)
+            # Rename on the main thread, where the file lists live.  Retry for a
+            # few seconds if the viewer (or another program) has the file open.
+            for attempt in range(10):
+                req = {'job': job, 'n': n, 'path': path, 'fwhm': fwhm, 'arcsec': arcsec,
+                       'error': error, 'last': attempt == 9, 'retry': False,
+                       'handled': threading.Event()}
+                self._sig_upd_rename.emit(req)
+                while not req['handled'].wait(0.5):
+                    if job['cancel'].is_set() and self._upd_job is not job:
+                        return   # abandoned: directory changed or window closed
+                if not req['retry']:
+                    break
+                job['cancel'].wait(0.5)
+        self._sig_upd_done.emit(job)
+
+    def _on_upd_rename(self, req: dict):
+        try:
+            job, old = req['job'], req['path']
+            if job is not self._upd_job:
+                return
+            if not job['cancel'].is_set():
+                self._btn_upd_fwhm.setText(f"Stop ({req['n']}/{len(job['paths'])})")
+            if old not in self._files_default:
+                return   # deleted while the job was running
+            if req['error']:
+                job['failed'].append(f"{old.name}: {req['error']}")
+                return
+            m = self._FWHM_RE.search(old.name)
+            new = old.with_name(
+                f"{old.name[:m.start(1)]}{req['fwhm']:.2f}{old.name[m.end(1):]}")
+            if new != old:
+                try:
+                    if new.exists():
+                        raise FileExistsError(f'{new.name} already exists')
+                    os.rename(old, new)
+                except PermissionError as exc:
+                    if req['last']:
+                        job['failed'].append(f'{old.name}: {exc.strerror or exc}')
+                    else:
+                        req['retry'] = True
+                    return
+                except OSError as exc:
+                    job['failed'].append(f'{old.name}: {exc}')
+                    return
+                self._path_renamed(old, new)
+            job['updated'] += 1
+            if not req['arcsec']:
+                job['pixels'] += 1
+        finally:
+            req['handled'].set()
+
+    def _path_renamed(self, old: Path, new: Path):
+        """Swap a renamed file's path everywhere without disturbing the view."""
+        self._renamed.pop(new, None)   # new is a real file again
+        self._renamed[old] = new
+        for files in (self._files, self._files_default, self._files_filtered):
+            if old in files:
+                files[files.index(old)] = new
+        if old in self._marked:
+            self._marked.discard(old)
+            self._marked.add(new)
+        with self._cache_lock:
+            if old in self._cache:
+                self._cache[new] = self._cache.pop(old)
+        if new in self._files:
+            row = self._files.index(new)
+            item = self._lw_files.item(row)
+            if item is not None:
+                item.setText(new.name)
+            if row == self._index:
+                self._lbl_file.setText(str(new))
+            self._update_graph()
+
+    def _on_upd_done(self, job: dict):
+        if job is not self._upd_job:
+            return
+        self._upd_job = None
+        self._btn_upd_fwhm.setEnabled(True)
+        self._btn_upd_fwhm.setText('Update FWHM')
+
+        # The names changed, so put the lists back in order, keeping the
+        # current file selected.
+        if self._files:
+            current = self._files[self._index]
+            self._files_default.sort()
+            self._files_filtered.sort()
+            if self._active_sort in ('default', 'fwhm'):
+                self._files = list(self._get_base_files())
+                if self._active_sort == 'fwhm':
+                    def key(p):
+                        v = self._name_value(self._FWHM_RE, p.name)
+                        return v if np.isfinite(v) else float('inf')
+                    self._files.sort(key=key)
+                if self._sort_reversed:
+                    self._files.reverse()
+                self._nav_gen += 1   # queued loads refer to the old order
+                self._index = self._nav_index = self._files.index(current)
+                self._populate_file_list()
+                self._lbl_count.setText(
+                    re.sub(r'^\d+', str(self._index + 1), self._lbl_count.text()))
+                if self._playing:
+                    self.next_image()
+
+        stopped = ' (stopped early)' if job['cancel'].is_set() else ''
+        msg = f"Updated {job['updated']} of {len(job['paths'])} file(s){stopped}."
+        if job['pixels']:
+            msg += (f"\n\n{job['pixels']} file(s) have no plate scale, so their values "
+                    f'are in pixels, not arcseconds.')
+        if job['failed']:
+            msg += f"\n\n{len(job['failed'])} file(s) were not changed:\n" + '\n'.join(
+                job['failed'][:20])
+            if len(job['failed']) > 20:
+                msg += f"\n… and {len(job['failed']) - 20} more"
+        QtWidgets.QMessageBox.information(self, 'Update FWHM', msg)
+
+    # ------------------------------------------------------------------
     # Delete
     # ------------------------------------------------------------------
 
@@ -3443,6 +3683,8 @@ class Astronalyze(QtWidgets.QMainWindow):
 
     def _delete_paths(self, paths: list[Path]):
         errors: dict[Path, str] = {}
+        # Update FWHM may have renamed files while the confirmation was open
+        paths = [self._current_path(p) for p in paths]
         for path in paths:
             try:
                 if HAS_SEND2TRASH:
