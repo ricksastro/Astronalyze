@@ -498,6 +498,18 @@ def fit_star_fwhm(cutout: np.ndarray, cx_hint: float = None, cy_hint: float = No
     except Exception:
         return None
 
+def _find_stars(finder, img: np.ndarray):
+    """Run a photutils star finder.  Centroid columns are always named
+    x_centroid / y_centroid (photutils before 3.0 called them xcentroid /
+    ycentroid)."""
+    sources = finder(img)
+    if sources is not None:
+        for axis in 'xy':
+            if f'{axis}centroid' in sources.colnames:
+                sources.rename_column(f'{axis}centroid', f'{axis}_centroid')
+    return sources
+
+
 def measure_star_fwhms(data: np.ndarray,
                        narrow_axis: bool = False) -> list[tuple[float, float, float]]:
     """Detect stars across an image and fit each one (see fit_star_fwhm).
@@ -521,11 +533,11 @@ def measure_star_fwhms(data: np.ndarray,
     _, median, std = sigma_clipped_stats(detect, sigma=3.0)
     daofind = DAOStarFinder(fwhm=max(2.0, 4.0 / det_stride),
                             threshold=5.0 * std)
-    sources = daofind(detect - median)
+    sources = _find_stars(daofind, detect - median)
     # Scale centroid coordinates back to full-resolution pixels
     if sources is not None and len(sources) > 0:
-        sources['xcentroid'] = np.array(sources['xcentroid']) * det_stride
-        sources['ycentroid'] = np.array(sources['ycentroid']) * det_stride
+        sources['x_centroid'] = np.array(sources['x_centroid']) * det_stride
+        sources['y_centroid'] = np.array(sources['y_centroid']) * det_stride
 
     if sources is None or len(sources) == 0:
         raise ValueError('no stars found')
@@ -535,8 +547,8 @@ def measure_star_fwhms(data: np.ndarray,
     # Record positions of saturated stars so we can exclude neighbours.
     est_raw_all = np.array(sources['peak']) + median
     sat_mask = est_raw_all >= sat_level * 0.75
-    sat_xs = np.array(sources['xcentroid'])[sat_mask]
-    sat_ys = np.array(sources['ycentroid'])[sat_mask]
+    sat_xs = np.array(sources['x_centroid'])[sat_mask]
+    sat_ys = np.array(sources['y_centroid'])[sat_mask]
 
     # Pre-filter saturated sources before grid selection so each cell
     # gets the brightest *valid* star, not just the brightest overall.
@@ -550,8 +562,8 @@ def measure_star_fwhms(data: np.ndarray,
         raise ValueError('no unsaturated stars found')
 
     h, w = work.shape
-    xs_all = np.array(sources['xcentroid'])
-    ys_all = np.array(sources['ycentroid'])
+    xs_all = np.array(sources['x_centroid'])
+    ys_all = np.array(sources['y_centroid'])
 
     # Exclude candidates too close to a saturated star — their PSF
     # is contaminated by scattered light and will skew the FWHM map.
@@ -592,7 +604,7 @@ def measure_star_fwhms(data: np.ndarray,
     half = 30
     fwhm_pts = []   # (x, y, fwhm)
     for src in candidates:
-        x, y = int(src['xcentroid']), int(src['ycentroid'])
+        x, y = int(src['x_centroid']), int(src['y_centroid'])
         x1, x2 = max(0, x - half), min(w, x + half)
         y1, y2 = max(0, y - half), min(h, y + half)
         if (x2 - x1) < 8 or (y2 - y1) < 8:
@@ -612,8 +624,8 @@ def measure_star_fwhms(data: np.ndarray,
         fwhm = fit_star_fwhm(cutout, cx_hint=x - x1, cy_hint=y - y1,
                              narrow_axis=narrow_axis)
         if fwhm is not None and 1.0 < fwhm < 30.0:
-            fwhm_pts.append((float(src['xcentroid']),
-                             float(src['ycentroid']), fwhm))
+            fwhm_pts.append((float(src['x_centroid']),
+                             float(src['y_centroid']), fwhm))
 
     if len(fwhm_pts) < 3:
         raise ValueError('not enough stars for map')
@@ -2677,10 +2689,10 @@ class Astronalyze(QtWidgets.QMainWindow):
             detect = work[::det_stride, ::det_stride]
             _, median, std = sigma_clipped_stats(detect, sigma=3.0)
             daofind = DAOStarFinder(fwhm=max(2.0, 4.0 / det_stride), threshold=5.0 * std)
-            sources = daofind(detect - median)
+            sources = _find_stars(daofind, detect - median)
             if sources is not None and len(sources) > 0:
-                sources['xcentroid'] = np.array(sources['xcentroid']) * det_stride
-                sources['ycentroid'] = np.array(sources['ycentroid']) * det_stride
+                sources['x_centroid'] = np.array(sources['x_centroid']) * det_stride
+                sources['y_centroid'] = np.array(sources['y_centroid']) * det_stride
 
             if sources is None or len(sources) == 0:
                 self._sig_inspector_done.emit({})
@@ -2688,8 +2700,8 @@ class Astronalyze(QtWidgets.QMainWindow):
 
             est_raw_all = np.array(sources['peak']) + median
             sat_mask = est_raw_all >= sat_level * 0.75
-            sat_xs = np.array(sources['xcentroid'])[sat_mask]
-            sat_ys = np.array(sources['ycentroid'])[sat_mask]
+            sat_xs = np.array(sources['x_centroid'])[sat_mask]
+            sat_ys = np.array(sources['y_centroid'])[sat_mask]
 
             sources = sources[est_raw_all < sat_level * 0.75]
             round_ok = ((np.abs(sources['roundness1']) < 0.5) &
@@ -2697,8 +2709,8 @@ class Astronalyze(QtWidgets.QMainWindow):
             sources = sources[round_ok]
 
             h, w = work.shape
-            xs_all = np.array(sources['xcentroid'])
-            ys_all = np.array(sources['ycentroid'])
+            xs_all = np.array(sources['x_centroid'])
+            ys_all = np.array(sources['y_centroid'])
 
             if len(sat_xs) > 0:
                 excl_radius = max(150.0, min(w, h) * 0.03)
@@ -2728,7 +2740,7 @@ class Astronalyze(QtWidgets.QMainWindow):
             seen = set()   # avoid fitting the same star twice (overlapping regions)
             for cell_rows in cell_candidates.values():
                 for src in cell_rows:
-                    x, y = int(src['xcentroid']), int(src['ycentroid'])
+                    x, y = int(src['x_centroid']), int(src['y_centroid'])
                     if (x, y) in seen:
                         continue
                     seen.add((x, y))
@@ -2748,8 +2760,8 @@ class Astronalyze(QtWidgets.QMainWindow):
                         continue
                     fwhm = fit_star_fwhm(cutout, cx_hint=x - x1, cy_hint=y - y1)
                     if fwhm is not None and 1.0 < fwhm < 30.0:
-                        star_results.append((float(src['xcentroid']),
-                                             float(src['ycentroid']), fwhm))
+                        star_results.append((float(src['x_centroid']),
+                                             float(src['y_centroid']), fwhm))
 
             # Assign fitted stars back to their cells
             result = {}
